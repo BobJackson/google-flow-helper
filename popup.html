@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Google Flow 1080p 批量下载助手</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 300px;
+      padding: 14px;
+      background: #141519;
+      color: #e5e7eb;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #ffffff;
+    }
+    .tag {
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(99, 102, 241, 0.22);
+      color: #a5b4fc;
+      border: 1px solid rgba(129, 140, 248, 0.35);
+    }
+    .card {
+      background: #1b1d24;
+      border: 1px solid #2a2d38;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      font-size: 12px;
+    }
+    .status-row {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 4px;
+      color: #9ca3af;
+    }
+    .status-row strong {
+      color: #f3f4f6;
+      font-weight: 500;
+    }
+    .btn {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid #303442;
+      background: #222530;
+      color: #e5e7eb;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      margin-bottom: 8px;
+      transition: background 0.15s;
+    }
+    .btn:hover:not(:disabled) {
+      background: #2c3040;
+    }
+    .btn.primary {
+      background: linear-gradient(135deg, #4f46e5, #6366f1);
+      border-color: #6366f1;
+      color: #ffffff;
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #4338ca, #4f46e5);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .tip {
+      font-size: 11px;
+      color: #9ca3af;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">Flow 1080p 批量下载</span>
+    <span class="tag">本地扩展</span>
+  </div>
+
+  <div class="card" id="status-card">
+    <div id="status-msg">正在检测当前标签页...</div>
+    <div class="status-row" id="row-project" style="display:none;">
+      <span>当前项目</span>
+      <strong id="val-project">-</strong>
+    </div>
+    <div class="status-row" id="row-state" style="display:none;">
+      <span>运行状态</span>
+      <strong id="val-state">空闲</strong>
+    </div>
+  </div>
+
+  <button class="btn primary" id="btn-toggle" disabled>展开 / 收起页面悬浮面板</button>
+  <button class="btn" id="btn-dl-settings">打开 Chrome 下载设置</button>
+
+  <p class="tip">
+    提示：请先在 Chrome 下载设置中关闭「下载前询问每个文件的保存位置」，避免批量下载被系统弹窗中断。
+  </p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

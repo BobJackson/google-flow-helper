@@ -1,0 +1,7 @@
+.DS_Store
+*.crx
+*.pem
+*.zip
+.vscode/
+.idea/
+node_modules/
