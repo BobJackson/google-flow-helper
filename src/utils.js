@@ -251,40 +251,67 @@
   }
 
   function getProjectName() {
-    // Look in top-left header (e.g., "12月 23 - 18:45" next to the home icon)
     const ignoreTexts = new Set([
-      '库', '工具', '回收站', '收起', '展开', 'library', 'tools', 'trash',
-      'collapse', 'flow', 'google flow', 'home', 'more_vert', 'more_horiz',
-      'add', 'help', 'settings'
+      '库', '工具', '回收站', '收起', '展开', '所有媒体', '对话', '今天', '昨天',
+      '返回', '搜索', '筛选', '过滤', '中', '小', '大', '全部',
+      'library', 'tools', 'trash', 'collapse', 'flow', 'google flow', 'home',
+      'all media', 'chats', 'today', 'yesterday', 'back', 'search', 'filter',
+      'more_vert', 'more_horiz', 'arrow_back', 'add', 'help', 'settings'
     ]);
-    const candidates = document.querySelectorAll('header *, nav *, h1, h2, [role="heading"], input[type="text"], button, span, div');
-    let best = null;
-    for (const el of candidates) {
-      if (isInsideExtensionUI(el)) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.top < 0 || rect.top > 72 || rect.left < 24 || rect.left > 280) continue;
-      if (rect.width < 20 || rect.height < 12 || rect.height > 48) continue;
 
-      let text = '';
-      if (el.tagName === 'INPUT') {
-        text = (el.value || '').trim();
-      } else if (el.children.length === 0) {
-        text = (el.textContent || '').trim();
-      } else {
-        continue;
+    const readHeaderText = (minLeft, maxLeft) => {
+      const candidates = document.querySelectorAll('header *, nav *, h1, h2, [role="heading"], input[type="text"], button, span, div');
+      let best = null;
+      for (const el of candidates) {
+        if (isInsideExtensionUI(el)) continue;
+        if (el.getAttribute('aria-hidden') === 'true') continue;
+        const cls = (typeof el.className === 'string' ? el.className : '') || '';
+        if (/material-symbols|material-icons|google-symbols/i.test(cls)) continue;
+
+        const rect = el.getBoundingClientRect();
+        if (rect.top < 0 || rect.top > 72 || rect.left < minLeft || rect.left > maxLeft) continue;
+        if (rect.width < 20 || rect.height < 12 || rect.height > 48) continue;
+
+        let text = '';
+        if (el.tagName === 'INPUT') {
+          text = (el.value || '').trim();
+        } else if (el.children.length === 0) {
+          text = (el.textContent || '').trim();
+        } else {
+          continue;
+        }
+
+        if (!text || text.length < 2 || text.length > 80) continue;
+        if (ignoreTexts.has(text.toLowerCase())) continue;
+        // Ignore single icon ligatures
+        if (/^[a-z0-9_]+$/.test(text) && text.includes('_')) continue;
+
+        if (!best || rect.top < best.top || (Math.abs(rect.top - best.top) < 8 && rect.left < best.left)) {
+          best = { text, top: rect.top, left: rect.left };
+        }
       }
+      return best ? best.text : '';
+    };
 
-      if (!text || text.length < 2 || text.length > 80) continue;
-      if (ignoreTexts.has(text.toLowerCase())) continue;
-      // Ignore single icon ligatures
-      if (/^[a-z0-9_]+$/.test(text) && text.includes('_')) continue;
-
-      if (!best || rect.top < best.top || (Math.abs(rect.top - best.top) < 8 && rect.left < best.left)) {
-        best = { text, top: rect.top, left: rect.left };
+    // On a collection route (/project/.../collection/...), prefer the collection title in the main top bar
+    if (/\/collection\/[a-zA-Z0-9_-]+/.test(location.pathname)) {
+      let minLeft = 220;
+      const navCandidates = document.querySelectorAll('nav, aside, [role="navigation"], mat-sidenav');
+      for (const nav of navCandidates) {
+        if (isInsideExtensionUI(nav)) continue;
+        const nr = nav.getBoundingClientRect();
+        if (nr.left <= 30 && nr.width > 60 && nr.width < 340 && nr.height > window.innerHeight * 0.4) {
+          minLeft = Math.max(180, nr.right + 12);
+          break;
+        }
       }
+      const collectionTitle = readHeaderText(minLeft, Math.max(minLeft + 180, window.innerWidth * 0.44));
+      if (collectionTitle) return collectionTitle;
     }
 
-    if (best) return best.text;
+    // Look in top-left header (e.g., "12月 24 - 08:28" next to the home icon)
+    const projectTitle = readHeaderText(24, 280);
+    if (projectTitle) return projectTitle;
 
     const docTitle = (document.title || '')
       .replace(/\s*[-|–—]\s*(Google\s*)?Flow.*$/i, '')
@@ -300,10 +327,20 @@
   function getCleanMenuText(el) {
     if (!el) return '';
     const iconTokens = new Set([
-      'download', 'file_download', 'arrow_right', 'chevron_right', 'navigate_next',
-      'more_vert', 'more_horiz', 'favorite', 'favorite_border', 'content_copy',
-      'share', 'delete', 'edit', 'flag', 'add', 'movie', 'video_library',
-      'play_arrow', 'play_circle', 'smart_display', 'open_in_new', 'upgrade'
+      'download', 'file_download', 'download_2', 'arrow_right', 'chevron_right',
+      'keyboard_arrow_right', 'navigate_next', 'more_vert', 'more_horiz',
+      'favorite', 'favorite_border', 'content_copy', 'share', 'delete', 'edit',
+      'flag', 'add', 'movie', 'video_library', 'play_arrow', 'play_circle',
+      'smart_display', 'open_in_new', 'upgrade', 'arrow_back', 'redo', 'undo',
+      'drive_file_rename_outline', 'playlist_add', 'add_to_queue', 'photo_library'
+    ]);
+    // Pure snake_case Material ligatures can always be stripped even if icon classes are obfuscated
+    const alwaysLigatureTokens = new Set([
+      'file_download', 'download_2', 'arrow_right', 'chevron_right',
+      'keyboard_arrow_right', 'navigate_next', 'more_vert', 'more_horiz',
+      'favorite_border', 'content_copy', 'video_library', 'play_arrow',
+      'play_circle', 'smart_display', 'open_in_new', 'arrow_back',
+      'drive_file_rename_outline', 'playlist_add', 'add_to_queue', 'photo_library'
     ]);
 
     const parts = [];
@@ -314,10 +351,13 @@
       if (!parent) continue;
       const cls = (typeof parent.className === 'string' ? parent.className : '') || '';
       const ariaHidden = parent.getAttribute('aria-hidden') === 'true';
+      const isIconTag = parent.tagName === 'MAT-ICON' || parent.tagName === 'I';
       const isIconClass = /material-symbols|material-icons|google-symbols|icon/i.test(cls);
       const raw = (node.nodeValue || '').trim();
       if (!raw) continue;
-      if ((ariaHidden || isIconClass) && iconTokens.has(raw.toLowerCase())) {
+      const lower = raw.toLowerCase();
+      if (alwaysLigatureTokens.has(lower)) continue;
+      if ((ariaHidden || isIconClass || isIconTag) && iconTokens.has(lower)) {
         continue;
       }
       parts.push(raw);

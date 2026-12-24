@@ -596,6 +596,7 @@
             <div class="gfh-row">
               <select class="gfh-select" id="gfh-quality" style="flex:1;">
                 <option value="1080p">1080p (高清重塑)</option>
+                <option value="4k">4K (高清重塑 · 消耗点数)</option>
                 <option value="720p">720p (原始尺寸)</option>
                 <option value="270p">270p (GIF 动画)</option>
               </select>

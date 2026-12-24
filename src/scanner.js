@@ -41,7 +41,7 @@
   }
 
   function findLeftNavContainer() {
-    const candidates = document.querySelectorAll('nav, aside, [role="navigation"]');
+    const candidates = document.querySelectorAll('nav, aside, [role="navigation"], mat-sidenav');
     for (const el of candidates) {
       if (U.isInsideExtensionUI(el)) continue;
       const r = el.getBoundingClientRect();
@@ -52,13 +52,50 @@
     return null;
   }
 
+  function findBottomComposerContainer() {
+    // Identify the floating bottom prompt bar in the redesigned Flow UI ("描述您的目标，输入 @ 添加媒体...")
+    const inputs = document.querySelectorAll('textarea, [contenteditable="true"], input[placeholder]');
+    for (const input of inputs) {
+      if (U.isInsideExtensionUI(input)) continue;
+      const rect = input.getBoundingClientRect();
+      if (rect.width < 80 || rect.height < 16) continue;
+      if (rect.bottom < window.innerHeight * 0.65) continue;
+
+      const placeholder = (
+        input.getAttribute('placeholder') ||
+        input.getAttribute('aria-label') ||
+        input.getAttribute('data-placeholder') ||
+        ''
+      );
+      const looksLikePrompt = /描述|目标|创作|提示|输入|添加媒体|create|prompt|describe|ask/i.test(placeholder);
+      if (!looksLikePrompt) continue;
+
+      let curr = input.parentElement;
+      let best = input;
+      while (curr && curr !== document.body && curr !== document.documentElement) {
+        if (curr.querySelector('flow-grid-tile-container')) break;
+        const r = curr.getBoundingClientRect();
+        if (r.height > window.innerHeight * 0.36 || r.width > window.innerWidth * 0.78) break;
+        if (countDistinctLargeMedia(curr) > 1) break;
+        best = curr;
+        curr = curr.parentElement;
+      }
+      return best;
+    }
+    return null;
+  }
+
   function getExcludedContainers() {
-    const excluded = [];
-    const chat = findChatSidebarContainer();
-    if (chat) excluded.push(chat);
+    const list = [];
+    const chatSidebar = findChatSidebarContainer();
+    if (chatSidebar) list.push(chatSidebar);
     const leftNav = findLeftNavContainer();
-    if (leftNav) excluded.push(leftNav);
-    return excluded;
+    if (leftNav) list.push(leftNav);
+    const bottomComposer = findBottomComposerContainer();
+    if (bottomComposer && !list.some((c) => c.contains(bottomComposer))) {
+      list.push(bottomComposer);
+    }
+    return { list, chatSidebar, leftNav, bottomComposer };
   }
 
   function isInExcluded(el, excludedList) {
@@ -74,11 +111,11 @@
 
   // Count how many distinct large media thumbnails live inside a potential card wrapper
   function countDistinctLargeMedia(el) {
-    const nodes = el.querySelectorAll('img, video');
+    const nodes = el.querySelectorAll('img, video, canvas');
     const boxes = [];
     for (const n of nodes) {
       const r = n.getBoundingClientRect();
-      if (r.width < 70 || r.height < 70) continue;
+      if (r.width < 55 || r.height < 55 || Math.max(r.width, r.height) < 80) continue;
       // Ignore stacked overlays (e.g. poster img + video element at the exact same spot)
       const overlapsExisting = boxes.some((b) => {
         const dx = Math.abs(b.left - r.left);
@@ -153,8 +190,11 @@
       const isSelected =
         btn.getAttribute('aria-pressed') === 'true' ||
         btn.getAttribute('aria-selected') === 'true' ||
+        btn.getAttribute('aria-checked') === 'true' ||
         btn.getAttribute('data-state') === 'on' ||
-        btn.getAttribute('data-state') === 'active';
+        btn.getAttribute('data-state') === 'active' ||
+        btn.classList.contains('mat-button-toggle-checked') ||
+        btn.classList.contains('mdc-tab--active');
       if (!isSelected) continue;
       const label = (
         (btn.getAttribute('aria-label') || '') + ' ' +
@@ -195,12 +235,12 @@
     }
 
     // 3. Play icon ligature or duration badge (e.g. "0:08")
-    const textEls = cardEl.querySelectorAll('span, div, p');
+    const textEls = cardEl.querySelectorAll('span, div, p, i, mat-icon, em');
     for (const el of textEls) {
       if (el.children.length > 0) continue;
       const t = (el.textContent || '').trim();
       if (!t) continue;
-      if (/^(play_arrow|play_circle|play_circle_filled|play_circle_outline|smart_display|videocam|movie|slow_motion_video)$/i.test(t)) {
+      if (/^(play_arrow|play_circle|play_circle_filled|play_circle_outline|smart_display|videocam|movie|slow_motion_video|video_file|motion_play)$/i.test(t)) {
         reasons.push(`icon-text:${t}`);
         break;
       }
@@ -217,31 +257,37 @@
         const parentBtn = svg.closest('button, [role="button"]');
         if (parentBtn) {
           const btnLabel = ((parentBtn.getAttribute('aria-label') || '') + ' ' + (parentBtn.getAttribute('title') || '')).toLowerCase();
-          if (/收藏|喜欢|更多|菜单|favorite|heart|more|menu/.test(btnLabel) || parentBtn.getAttribute('aria-haspopup') === 'menu') {
+          if (/收藏|喜欢|更多|菜单|选择|favorite|heart|more|menu|check|select/.test(btnLabel) || parentBtn.getAttribute('aria-haspopup') === 'menu') {
             continue;
           }
         }
         const r = svg.getBoundingClientRect();
-        if (r.width < 10 || r.width > 48 || r.height < 10 || r.height > 48) continue;
+        if (r.width < 6 || r.width > 56 || r.height < 6 || r.height > 56) continue;
         const relLeft = r.left - cardRect.left;
         const relBottom = cardRect.bottom - r.bottom;
-        if (relLeft >= -4 && relLeft <= cardRect.width * 0.32 && relBottom >= -4 && relBottom <= cardRect.height * 0.25) {
+        if (relLeft >= -4 && relLeft <= cardRect.width * 0.34 && relBottom >= -4 && relBottom <= cardRect.height * 0.28) {
           reasons.push('bottom-left-play-svg');
           break;
         }
       }
     }
 
-    // 5. Also check bottom-left non-button icon container (e.g. font icon or img badge)
+    // 5. Also check bottom-left icon / badge (font icon, mat-icon, or play badge)
     if (!reasons.length) {
-      const badges = cardEl.querySelectorAll('i, span[class*="icon"], span[class*="symbol"], div[class*="badge"]');
+      const badges = cardEl.querySelectorAll('i, mat-icon, span[class*="icon"], span[class*="symbol"], div[class*="badge"], [class*="play"]');
       for (const b of badges) {
-        if (b.closest('button, [role="button"]')) continue;
+        const parentBtn = b.closest('button, [role="button"]');
+        if (parentBtn) {
+          const btnLabel = ((parentBtn.getAttribute('aria-label') || '') + ' ' + (parentBtn.getAttribute('title') || '')).toLowerCase();
+          if (/收藏|喜欢|更多|菜单|选择|favorite|heart|more|menu|check|select/.test(btnLabel) || parentBtn.getAttribute('aria-haspopup') === 'menu') {
+            continue;
+          }
+        }
         const r = b.getBoundingClientRect();
-        if (r.width < 10 || r.width > 48 || r.height < 10 || r.height > 48) continue;
+        if (r.width < 8 || r.width > 56 || r.height < 8 || r.height > 56) continue;
         const relLeft = r.left - cardRect.left;
         const relBottom = cardRect.bottom - r.bottom;
-        if (relLeft >= -4 && relLeft <= cardRect.width * 0.32 && relBottom >= -4 && relBottom <= cardRect.height * 0.28) {
+        if (relLeft >= -4 && relLeft <= cardRect.width * 0.34 && relBottom >= -4 && relBottom <= cardRect.height * 0.28) {
           reasons.push('bottom-left-badge');
           break;
         }
@@ -259,8 +305,8 @@
     let candidateId = '';
 
     // 1. Check attributes on card and nearby wrappers for a stable UUID or item ID
-    const attrNames = ['data-item-id', 'data-media-id', 'data-asset-id', 'data-clip-id', 'data-id', 'id'];
-    const inspectNodes = [cardEl, ...Array.from(cardEl.querySelectorAll('[data-item-id], [data-media-id], [data-asset-id], [data-clip-id], [data-id], a[href]')).slice(0, 6)];
+    const attrNames = ['data-item-id', 'data-media-id', 'data-asset-id', 'data-clip-id', 'data-tile-id', 'data-id', 'data-key', 'data-testid', 'id'];
+    const inspectNodes = [cardEl, ...Array.from(cardEl.querySelectorAll('[data-item-id], [data-media-id], [data-asset-id], [data-clip-id], [data-tile-id], [data-id], [data-key], a[href]')).slice(0, 6)];
     for (const node of inspectNodes) {
       for (const attr of attrNames) {
         const val = node.getAttribute(attr);
@@ -270,7 +316,7 @@
           candidateId = `uuid:${uuid}`;
           break;
         }
-        if (attr !== 'id' && val.length >= 6 && !/^radix-/i.test(val)) {
+        if (attr !== 'id' && attr !== 'data-testid' && val.length >= 6 && !/^radix-/i.test(val)) {
           candidateId = `${attr}:${val}`;
           break;
         }
@@ -352,7 +398,7 @@
       const al = (b.getAttribute('aria-label') || '').trim();
       const txt = (b.textContent || '').trim();
       if (!al) continue;
-      if (/^(收藏|取消收藏|重复使用提示|下载|更多选项|favorite|redo|download|more options|more)$/i.test(al)) {
+      if (/^(收藏|取消收藏|重复使用提示|下载|更多选项|更多操作|更多|选择|favorite|redo|download|more options|more actions|more|select)$/i.test(al)) {
         continue;
       }
       if (/play_circle|play_arrow/i.test(txt) || al.length >= 4) {
@@ -411,11 +457,15 @@
 
   // Scan currently mounted cards in the main library grid
   function scanVisibleCards({ videoOnly = true } = {}) {
-    const excluded = getExcludedContainers();
-    const chatSidebar = excluded[0];
-    const chatLeftBoundary = chatSidebar ? chatSidebar.getBoundingClientRect().left : window.innerWidth;
+    const { list: excluded, chatSidebar } = getExcludedContainers();
+    const chatRect = chatSidebar ? chatSidebar.getBoundingClientRect() : null;
+    // Only apply right-hand chat boundary when a genuine right-side chat panel is detected
+    const chatLeftBoundary =
+      chatRect && chatRect.left > window.innerWidth * 0.45
+        ? chatRect.left
+        : window.innerWidth;
 
-    const mediaNodes = document.querySelectorAll('img, video');
+    const mediaNodes = document.querySelectorAll('img, video, canvas');
     const cardSet = new Set();
 
     for (const media of mediaNodes) {
@@ -423,7 +473,7 @@
       if (!U.isElementVisible(media, { allowZeroOpacity: false })) continue;
       const r = media.getBoundingClientRect();
       // Main grid cards are substantially larger than icons/avatars and not full-screen backdrops
-      if (r.width < 95 || r.height < 95) continue;
+      if (r.width < 60 || r.height < 60 || Math.max(r.width, r.height) < 90) continue;
       if (r.width > window.innerWidth * 0.72) continue;
       // Exclude items visually inside the right-hand chat area
       if (chatSidebar && r.left >= chatLeftBoundary - 12) continue;
@@ -434,6 +484,18 @@
       if (card && !isInExcluded(card, excluded)) {
         cardSet.add(card);
       }
+    }
+
+    // Also include native Flow grid tiles directly in case media uses CSS background
+    for (const tile of document.querySelectorAll('flow-grid-tile-container')) {
+      if (cardSet.has(tile) || isInExcluded(tile, excluded)) continue;
+      if (!U.isElementVisible(tile, { allowZeroOpacity: false })) continue;
+      const r = tile.getBoundingClientRect();
+      if (r.width < 60 || r.height < 60 || Math.max(r.width, r.height) < 90) continue;
+      if (r.width > window.innerWidth * 0.72) continue;
+      if (chatSidebar && r.left >= chatLeftBoundary - 12) continue;
+      if (r.bottom < 70) continue;
+      cardSet.add(tile);
     }
 
     let cards = Array.from(cardSet);
@@ -447,13 +509,13 @@
       : scrollContainer.getBoundingClientRect();
     const currentScrollTop = scrollContainer.scrollTop || 0;
 
-    // If multiple cards exist, filter to the dominant grid width cluster (prevents stray banners)
+    // If multiple cards exist, filter out stray full-width banners while allowing mixed portrait/landscape ratios
     if (cards.length >= 3) {
       const widths = cards.map((c) => c.getBoundingClientRect().width).sort((a, b) => a - b);
       const medianW = widths[Math.floor(widths.length / 2)];
       cards = cards.filter((c) => {
         const w = c.getBoundingClientRect().width;
-        return w >= medianW * 0.55 && w <= medianW * 1.85;
+        return w >= medianW * 0.45 && w <= medianW * 2.5;
       });
     }
 
@@ -665,6 +727,20 @@
 
   // Generate a safe diagnostic snapshot to help troubleshoot DOM changes quickly
   function generateDiagnosticReport(recentLogs = [], actionHistory = []) {
+    const excludedInfo = getExcludedContainers();
+    const describeBox = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        tag: el.tagName,
+        className: (typeof el.className === 'string' ? el.className : '').slice(0, 60),
+        rect: `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}`
+      };
+    };
+
+    const allMediaNodes = Array.from(document.querySelectorAll('img, video, canvas')).filter(
+      (n) => !U.isInsideExtensionUI(n)
+    );
     const allScan = scanVisibleCards({ videoOnly: false });
     const videoScan = scanVisibleCards({ videoOnly: true });
     const openMenus = Array.from(
@@ -741,11 +817,18 @@
     });
 
     const report = {
-      version: '1.0.3',
+      version: '1.0.4',
       url: location.href,
       projectId: U.getProjectId(),
       projectName: U.getProjectName(),
       viewport: `${window.innerWidth}x${window.innerHeight}`,
+      excludedContainers: {
+        chatSidebar: describeBox(excludedInfo.chatSidebar),
+        leftNav: describeBox(excludedInfo.leftNav),
+        bottomComposer: describeBox(excludedInfo.bottomComposer)
+      },
+      rawMediaNodeCount: allMediaNodes.length,
+      flowTileCount: document.querySelectorAll('flow-grid-tile-container').length,
       scrollContainer: allScan.scrollContainer
         ? `${allScan.scrollContainer.tagName} (scrollH=${allScan.scrollContainer.scrollHeight}, clientH=${allScan.scrollContainer.clientHeight})`
         : 'none',

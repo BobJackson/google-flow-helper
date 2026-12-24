@@ -52,7 +52,7 @@
       this.actionHistory = [];
 
       this.settings = {
-        quality: '1080p',          // '1080p' | '720p' | '270p'
+        quality: '1080p',          // '4k' | '1080p' | '720p' | '270p'
         videoOnly: true,
         organizeFolder: true,
         folderRoot: 'GoogleFlow',
@@ -195,7 +195,7 @@
             }
             const hasMenuSignals =
               el.querySelector('[role="menuitem"], [role="option"]') ||
-              /1080p|720p|270p|下载|download|移至回收站/i.test(el.textContent || '');
+              /4k|1080p|720p|270p|下载|download|移至回收站/i.test(el.textContent || '');
             if (!hasMenuSignals) continue;
           }
           const innerMenu = el.matches('[role="menu"], [data-radix-menu-content], .mat-mdc-menu-panel, .mat-menu-panel')
@@ -243,7 +243,9 @@
       }
 
       // Also inspect floating overlay menu triggers positioned over the card
-      const allPopupTriggers = document.querySelectorAll('button[aria-haspopup="menu"]');
+      const allPopupTriggers = document.querySelectorAll(
+        'button[aria-haspopup="menu"], button[aria-haspopup="true"], [role="button"][aria-haspopup="menu"], button.mat-mdc-menu-trigger, button.mat-menu-trigger'
+      );
       for (const btn of allPopupTriggers) {
         if (U.isInsideExtensionUI(btn) || candidates.includes(btn)) continue;
         const r = btn.getBoundingClientRect();
@@ -255,15 +257,25 @@
         }
       }
 
+      const isMenuPopupTrigger = (btn) => {
+        const hp = btn.getAttribute('aria-haspopup');
+        return (
+          hp === 'menu' ||
+          hp === 'true' ||
+          btn.classList.contains('mat-mdc-menu-trigger') ||
+          btn.classList.contains('mat-menu-trigger')
+        );
+      };
+
       // Fast path: exact match for Google Flow's "更多选项" / "more_vert" / aria-haspopup="menu" button
       // Evaluated regardless of CSS :hover hidden state so we NEVER accidentally click play_circle!
       for (const btn of candidates) {
         if (U.isElementDisabled(btn)) continue;
         const ariaLabel = (btn.getAttribute('aria-label') || '').trim();
         const rawText = (btn.textContent || '').trim();
-        const hasMenuPopup = btn.getAttribute('aria-haspopup') === 'menu';
+        const hasMenuPopup = isMenuPopupTrigger(btn);
         const isMoreIcon = /^(more_vert|more_horiz|⋯|⋮|\.\.\.|…)$/i.test(rawText);
-        const isMoreLabel = /^(更多选项|更多|更多操作|more options|more actions|more)$/i.test(ariaLabel);
+        const isMoreLabel = /^(更多选项|更多|更多操作|操作菜单|more options|more actions|more)$/i.test(ariaLabel);
 
         if (hasMenuPopup && (isMoreIcon || isMoreLabel)) {
           return btn;
@@ -284,6 +296,7 @@
 
           const ariaLabel = (btn.getAttribute('aria-label') || '').trim();
           const rawText = (btn.textContent || '').trim();
+          const hasMenuPopup = isMenuPopupTrigger(btn);
           const label = [
             ariaLabel,
             btn.getAttribute('title'),
@@ -298,15 +311,15 @@
           if (isPlayPreview) continue;
 
           const isOtherTileAction =
-            /^(收藏|取消收藏|喜欢|重复使用提示|下载|favorite|favourite|heart|unfavorite|like|redo|reuse prompt|download)$/i.test(ariaLabel) ||
-            /^(favorite|favorite_border|redo|download|file_download)$/i.test(rawText);
-          if (isOtherTileAction && btn.getAttribute('aria-haspopup') !== 'menu') {
+            /^(收藏|取消收藏|喜欢|重复使用提示|下载|选择|取消选择|favorite|favourite|heart|unfavorite|like|redo|reuse prompt|download|select)$/i.test(ariaLabel) ||
+            /^(favorite|favorite_border|redo|download|file_download|check|check_circle)$/i.test(rawText);
+          if (isOtherTileAction && !hasMenuPopup) {
             continue;
           }
 
           const hasExplicitMenuSignal =
-            btn.getAttribute('aria-haspopup') === 'menu' ||
-            /更多选项|更多操作|更多|菜单|more options|more actions|\bmore\b/i.test(label) ||
+            hasMenuPopup ||
+            /更多选项|更多操作|操作菜单|更多|菜单|more options|more actions|\bmore\b/i.test(label) ||
             /^(more_vert|more_horiz|⋯|⋮|\.\.\.|…)$/i.test(rawText) ||
             btn.querySelectorAll('svg circle').length === 3;
 
@@ -316,10 +329,10 @@
           }
 
           let score = 0;
-          if (btn.getAttribute('aria-haspopup') === 'menu') score += 140;
-          if (/更多选项|更多操作|更多|more options|more actions|\bmore\b/i.test(ariaLabel)) score += 110;
+          if (hasMenuPopup) score += 140;
+          if (/更多选项|更多操作|操作菜单|更多|more options|more actions|\bmore\b/i.test(ariaLabel)) score += 110;
           if (/^(more_vert|more_horiz|⋯|⋮|\.\.\.|…)$/i.test(rawText)) score += 110;
-          if (btn.hasAttribute('aria-expanded') && btn.getAttribute('aria-haspopup') === 'menu') score += 40;
+          if (btn.hasAttribute('aria-expanded') && hasMenuPopup) score += 40;
           if (/^radix-/i.test(btn.id || '')) score += 25;
 
           const circles = btn.querySelectorAll('svg circle');
@@ -328,8 +341,9 @@
           if (!allowHidden) {
             const relTop = r.top - cardRect.top;
             const relLeft = r.left - cardRect.left;
+            // New Flow layout puts the "..." trigger at top-left; older layout put it at top-right
             if (relTop >= -6 && relTop <= cardRect.height * 0.4) score += 20;
-            if (relLeft > cardRect.width * 0.35) score += 15;
+            if (relLeft <= cardRect.width * 0.38 || relLeft >= cardRect.width * 0.55) score += 15;
             if (parseFloat(style.opacity) > 0.1) score += 10;
           }
 
@@ -369,7 +383,9 @@
       for (const t of targets) {
         U.dispatchHover(t, 0.5, 0.35);
       }
-      await U.sleep(140, signal);
+      await U.sleep(120, signal);
+      // Cover both top-left (new Flow UI) and top-right (legacy Flow UI) action button corners
+      U.dispatchHover(cardEl, 0.14, 0.12);
       U.dispatchHover(cardEl, 0.85, 0.12);
       // Also try focusin on card/inner focusable wrapper in case toolbar mounts on :focus-within
       try {
@@ -419,10 +435,10 @@
         cardEl.classList.contains('mat-context-menu-trigger') ||
         cardEl.tagName === 'FLOW-GRID-TILE-CONTAINER';
 
-      if (isContextMenuTrigger) {
-        const { x, y } = U.getElementPoint(cardEl, 0.5, 0.5);
+      const tryContextMenu = async (targetEl) => {
+        const { x, y } = U.getElementPoint(targetEl, 0.5, 0.5);
         try {
-          cardEl.dispatchEvent(new MouseEvent('contextmenu', {
+          targetEl.dispatchEvent(new MouseEvent('contextmenu', {
             bubbles: true,
             cancelable: true,
             composed: true,
@@ -433,7 +449,11 @@
             clientY: y
           }));
         } catch (_) {}
-        menu = await U.waitFor(findActionMenu, { timeout: 950, interval: 80, signal });
+        return U.waitFor(findActionMenu, { timeout: 950, interval: 80, signal });
+      };
+
+      if (isContextMenuTrigger) {
+        menu = await tryContextMenu(cardEl);
         if (menu) {
           this.lastActionTrace.openedVia = 'mat-context-menu';
           this.lastActionTrace.rootMenu = this.describeElement(menu);
@@ -456,6 +476,18 @@
       this.lastActionTrace.moreBtn = this.describeElement(moreBtn);
 
       if (!moreBtn) {
+        // Strategy 3 fallback: try right-click contextmenu on card or its media child
+        if (!isContextMenuTrigger) {
+          const mediaTarget = cardEl.querySelector('video, img') || cardEl;
+          menu = await tryContextMenu(mediaTarget);
+          if (menu) {
+            this.lastActionTrace.openedVia = 'fallback-context-menu';
+            this.lastActionTrace.rootMenu = this.describeElement(menu);
+            this.onLog('已通过右键菜单兜底打开操作菜单', 'info');
+            return menu;
+          }
+          await this.closeAllMenus(signal);
+        }
         throw new Error('未在视频卡片上找到「更多选项 (...)」按钮（可点击「复制诊断报告」排查）');
       }
 
@@ -499,6 +531,19 @@
         menu = await U.waitFor(findActionMenu, { timeout: 900, interval: 80, signal });
       }
 
+      // Fallback right-click if clicking moreBtn didn't open the action menu
+      if (!menu && !isContextMenuTrigger) {
+        await this.closeAllMenus(signal);
+        const mediaTarget = cardEl.querySelector('video, img') || cardEl;
+        menu = await tryContextMenu(mediaTarget);
+        if (menu) {
+          this.lastActionTrace.openedVia = 'fallback-context-menu';
+          this.lastActionTrace.rootMenu = this.describeElement(menu);
+          this.onLog('已通过右键菜单兜底打开操作菜单', 'info');
+          return menu;
+        }
+      }
+
       if (!menu) {
         const stray = findAnyFreshMenu();
         this.lastActionTrace.strayMenu = this.describeElement(stray);
@@ -522,15 +567,17 @@
         const raw = (el.textContent || '').trim();
         if (/^(下载|download)$/i.test(clean)) return el;
         if (/^(下载|download)\b/i.test(clean) && !/1080p|720p|270p|4k/i.test(clean)) return el;
-        if (/下载/.test(raw) && raw.length <= 24 && !/1080p|720p|270p/i.test(raw)) return el;
+        if (/下载/.test(raw) && raw.length <= 40 && !/1080p|720p|270p|4k/i.test(raw)) return el;
       }
       return null;
     }
 
     findQualityMenuItem(quality, excludeMenu) {
+      const qLower = (quality || '1080p').toLowerCase();
       const targetRegex =
-        quality === '1080p' ? /(?:^|[^\d])1080p(?![\da-z])/i :
-        quality === '720p' ? /(?:^|[^\d])720p(?![\da-z])/i :
+        qLower === '4k' ? /(?:^|[^\d])4k(?![\da-z])/i :
+        qLower === '1080p' ? /(?:^|[^\d])1080p(?![\da-z])/i :
+        qLower === '720p' ? /(?:^|[^\d])720p(?![\da-z])/i :
         /(?:^|[^\d])270p(?![\da-z])|\bgif\b/i;
 
       const allMenus = this.getVisibleMenus();
@@ -540,11 +587,12 @@
         ...allMenus.filter((m) => m === excludeMenu)
       ];
 
-      const searchInRoot = (root) => {
-        const items = root.querySelectorAll('[role="menuitem"], [role="option"], button, a, li');
+      const searchInRoot = (root, selector = '[role="menuitem"], [role="option"], button, a, li') => {
+        const items = root.querySelectorAll(selector);
         for (const el of items) {
           if (U.isInsideExtensionUI(el)) continue;
           if (!U.isElementVisible(el)) continue;
+          if (excludeMenu && root === document && excludeMenu.contains(el)) continue;
           // Ignore outer wrappers containing multiple resolution rows
           const raw = (el.textContent || '').trim();
           const resMatches = (raw.match(/270p|720p|1080p|4k/gi) || []);
@@ -552,7 +600,7 @@
 
           const text = U.getCleanMenuText(el) || raw;
           if (!targetRegex.test(text)) continue;
-          if (/升级|upgrade/i.test(text) && quality !== '4k') continue;
+          if (/升级|upgrade/i.test(text) && qLower !== '4k') continue;
           return { el, menu: root, text, disabled: U.isElementDisabled(el) };
         }
         return null;
@@ -570,11 +618,16 @@
         if (hit) return hit;
       }
 
+      // Portal-agnostic fallback for any visible ARIA menuitem/option outside the root menu
+      const globalHit = searchInRoot(document, '[role="menuitem"], [role="option"]');
+      if (globalHit) return globalHit;
+
       return null;
     }
 
     hasAnyVideoQualityOption(excludeMenu) {
       return Boolean(
+        this.findQualityMenuItem('4k', excludeMenu) ||
         this.findQualityMenuItem('1080p', excludeMenu) ||
         this.findQualityMenuItem('720p', excludeMenu) ||
         this.findQualityMenuItem('270p', excludeMenu)
@@ -660,8 +713,10 @@
         if (!U.isElementVisible(el)) return;
         if (requireTopRight) {
           const r = el.getBoundingClientRect();
-          if (r.width < 140 || r.width > 600 || r.height < 32 || r.height > 280) return;
-          if (r.top < -10 || r.top > window.innerHeight * 0.48 || r.right < window.innerWidth * 0.5) return;
+          if (r.width < 120 || r.width > 680 || r.height < 28 || r.height > 300) return;
+          const isNearTop = r.top >= -10 && r.top <= window.innerHeight * 0.48;
+          const isNearBottom = r.bottom >= window.innerHeight * 0.65 && r.bottom <= window.innerHeight + 16;
+          if (!isNearTop && !isNearBottom) return;
         }
 
         if (isUpscale) upscalingText = rawText;
@@ -709,7 +764,7 @@
 
     async waitForUpscaleAndDownload({ requestId, quality, clickTime, onTick, signal }) {
       const maxWaitMs = Math.max(60_000, (this.settings.maxWaitMinutes || 6) * 60 * 1000);
-      const noSignalFastFailMs = quality === '1080p' ? 25_000 : 18_000;
+      const noSignalFastFailMs = (quality === '1080p' || quality === '4k') ? 25_000 : 18_000;
       const postToastGoneGraceMs = 45_000;
 
       let downloadStarted = false;
@@ -766,12 +821,13 @@
           }
 
           // Report live stage to UI
+          const qualityLabel = quality === '4k' ? '4K' : quality;
           const stage = downloadCompleted
             ? '已完成'
             : downloadStarted
             ? '下载保存中'
             : toast.upscaling
-            ? '1080p 高清重塑中'
+            ? `${qualityLabel} 高清重塑中`
             : toastSeen
             ? '等待下载落盘'
             : '等待响应';
