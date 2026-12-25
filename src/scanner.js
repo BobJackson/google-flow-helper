@@ -300,9 +300,19 @@
     };
   }
 
-  function extractCardIdentity(cardEl) {
+  function extractCardIdentity(cardEl, { absLeft = null, absTop = null, width = null } = {}) {
     let thumbUrl = '';
     let candidateId = '';
+    let isVolatileId = false;
+
+    const routeUuids = U.getRouteUuids();
+    const fingerprints = [];
+    const fpSet = new Set();
+    const addFp = (fp) => {
+      if (!fp || fpSet.has(fp)) return;
+      fpSet.add(fp);
+      fingerprints.push(fp);
+    };
 
     // 1. Check attributes on card and nearby wrappers for a stable UUID or item ID
     const attrNames = ['data-item-id', 'data-media-id', 'data-asset-id', 'data-clip-id', 'data-tile-id', 'data-id', 'data-key', 'data-testid', 'id'];
@@ -311,82 +321,116 @@
       for (const attr of attrNames) {
         const val = node.getAttribute(attr);
         if (!val) continue;
-        const uuid = U.extractUuid(val);
+        const uuid = U.extractAssetUuid(val, routeUuids);
         if (uuid) {
-          candidateId = `uuid:${uuid}`;
-          break;
+          const fp = `uuid:${uuid}`;
+          addFp(fp);
+          if (!candidateId) candidateId = fp;
+          continue;
         }
-        if (attr !== 'id' && attr !== 'data-testid' && val.length >= 6 && !/^radix-/i.test(val)) {
-          candidateId = `${attr}:${val}`;
-          break;
+        if (
+          attr !== 'id' &&
+          attr !== 'data-testid' &&
+          val.length >= 6 &&
+          !/^radix-/i.test(val) &&
+          !routeUuids.has(val.toLowerCase())
+        ) {
+          const fp = `${attr}:${val}`;
+          addFp(fp);
+          if (!candidateId) candidateId = fp;
         }
       }
-      if (candidateId) break;
       const href = node.getAttribute('href');
       if (href) {
-        const uuid = U.extractUuid(href);
+        const uuid = U.extractAssetUuid(href, routeUuids);
         if (uuid) {
-          candidateId = `href:${uuid}`;
-          break;
+          const fp = `href:${uuid}`;
+          addFp(fp);
+          if (!candidateId) candidateId = fp;
         }
       }
     }
 
     // 2. Inspect <video> and <img> sources for thumbnail & media identity
+    // Keep stable (http/https) URLs strictly separated from volatile (blob:/data:) URLs
     const videoEl = cardEl.querySelector('video');
     const imgEl = cardEl.querySelector('img');
-    const rawUrls = [];
+    const stableUrls = [];
+    const volatileUrls = [];
+    const pushUrl = (u) => {
+      if (!u || typeof u !== 'string') return;
+      const trimmed = u.trim();
+      if (!trimmed) return;
+      if (U.isVolatileMediaUrl(trimmed)) {
+        volatileUrls.push(trimmed);
+      } else {
+        stableUrls.push(trimmed);
+      }
+    };
+
     if (videoEl) {
       if (videoEl.poster) {
         thumbUrl = videoEl.poster;
-        rawUrls.push(videoEl.poster);
+        pushUrl(videoEl.poster);
       }
       if (videoEl.currentSrc || videoEl.src) {
-        rawUrls.push(videoEl.currentSrc || videoEl.src);
+        pushUrl(videoEl.currentSrc || videoEl.src);
       }
       const srcEl = videoEl.querySelector('source[src]');
-      if (srcEl && srcEl.src) rawUrls.push(srcEl.src);
+      if (srcEl && srcEl.src) pushUrl(srcEl.src);
     }
     if (imgEl) {
       const imgSrc = imgEl.currentSrc || imgEl.src || imgEl.getAttribute('src') || '';
       if (imgSrc) {
         if (!thumbUrl) thumbUrl = imgSrc;
-        rawUrls.push(imgSrc);
+        pushUrl(imgSrc);
       }
     }
 
     // Check CSS background-image as fallback
-    if (!thumbUrl) {
+    if (!thumbUrl || !stableUrls.length) {
       const bgNodes = [cardEl, ...Array.from(cardEl.querySelectorAll('[style*="background"]')).slice(0, 4)];
       for (const n of bgNodes) {
         const bg = window.getComputedStyle(n).backgroundImage || '';
         const m = bg.match(/url\(["']?([^"')]+)["']?\)/);
         if (m && m[1]) {
-          thumbUrl = m[1];
-          rawUrls.push(m[1]);
+          if (!thumbUrl) thumbUrl = m[1];
+          pushUrl(m[1]);
           break;
         }
       }
     }
 
-    if (!candidateId) {
-      for (const url of rawUrls) {
-        const uuid = U.extractUuid(url);
-        if (uuid) {
-          candidateId = `media:${uuid}`;
-          break;
-        }
+    // Collect stable fingerprints from every non-blob media URL so mounting/unmounting <video> never breaks identity
+    for (const url of stableUrls) {
+      const uuid = U.extractAssetUuid(url, routeUuids);
+      if (uuid) {
+        const fp = `media:${uuid}`;
+        addFp(fp);
+        if (!candidateId) candidateId = fp;
+      }
+      const norm = U.normalizeMediaUrl(url);
+      if (norm) {
+        const fp = `url:${U.djb2Hash(norm)}`;
+        addFp(fp);
+        if (!candidateId) candidateId = fp;
       }
     }
 
-    if (!candidateId && rawUrls.length) {
-      const norm = U.normalizeMediaUrl(rawUrls[0]);
-      candidateId = `url:${U.djb2Hash(norm)}`;
+    // Only fall back to volatile URL or scroll-independent grid coordinates if no stable ID exists
+    if (!candidateId && volatileUrls.length) {
+      const norm = U.normalizeMediaUrl(volatileUrls[0]);
+      candidateId = `volatile:${U.djb2Hash(norm)}`;
+      isVolatileId = true;
     }
 
     if (!candidateId) {
       const r = cardEl.getBoundingClientRect();
-      candidateId = `pos:${Math.round(r.left)}_${Math.round(r.top)}_${Math.round(r.width)}`;
+      const pxLeft = absLeft != null ? absLeft : Math.round(r.left);
+      const pxTop = absTop != null ? absTop : Math.round(r.top + window.scrollY);
+      const pxWidth = width != null ? width : Math.round(r.width);
+      candidateId = `pos:${pxLeft}_${pxTop}_${pxWidth}`;
+      isVolatileId = true;
     }
 
     const shortId = candidateId.replace(/^[a-z-]+:/, '').slice(0, 8);
@@ -417,7 +461,9 @@
       id: candidateId,
       shortId,
       thumbUrl,
-      label: label.trim().slice(0, 60)
+      label: label.trim().slice(0, 60),
+      fingerprints,
+      isVolatileId
     };
   }
 
@@ -504,10 +550,11 @@
     cards = cards.filter((c) => !cards.some((other) => other !== c && other.contains(c)));
 
     const scrollContainer = findScrollContainerForCards(cards);
-    const scrollRect = scrollContainer === document.documentElement || scrollContainer === document.body
+    const isWindowScroll = scrollContainer === document.documentElement || scrollContainer === document.body;
+    const scrollRect = isWindowScroll
       ? { top: 0, left: 0 }
       : scrollContainer.getBoundingClientRect();
-    const currentScrollTop = scrollContainer.scrollTop || 0;
+    const currentScrollTop = isWindowScroll ? window.scrollY : (scrollContainer.scrollTop || 0);
 
     // If multiple cards exist, filter out stray full-width banners while allowing mixed portrait/landscape ratios
     if (cards.length >= 3) {
@@ -528,21 +575,53 @@
       const isVideo = mediaCheck.isVideo || videoTabActive;
       if (videoOnly && !isVideo) continue;
 
-      const identity = extractCardIdentity(cardEl);
       const absTop = Math.round(rect.top - scrollRect.top + currentScrollTop);
       const absLeft = Math.round(rect.left - scrollRect.left);
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      const identity = extractCardIdentity(cardEl, { absLeft, absTop, width });
 
       items.push({
         ...identity,
         isVideo,
         videoReasons: mediaCheck.reasons,
         element: cardEl,
+        elementRef: typeof WeakRef !== 'undefined' ? new WeakRef(cardEl) : null,
         scrollTop: currentScrollTop,
         absTop,
         absLeft,
-        width: Math.round(rect.width),
-        height: Math.round(rect.height)
+        width,
+        height
       });
+    }
+
+    // Detect fingerprints or primary IDs shared by multiple distinct cards in the same snapshot
+    // (e.g. two clips sharing a start-frame poster or loading placeholder) and disambiguate them
+    const idCounts = new Map();
+    const fpCounts = new Map();
+    for (const it of items) {
+      idCounts.set(it.id, (idCounts.get(it.id) || 0) + 1);
+      for (const fp of it.fingerprints || []) {
+        fpCounts.set(fp, (fpCounts.get(fp) || 0) + 1);
+      }
+    }
+    for (const it of items) {
+      if (it.fingerprints?.length) {
+        it.fingerprints = it.fingerprints.filter((fp) => (fpCounts.get(fp) || 0) <= 1);
+      }
+      if ((idCounts.get(it.id) || 0) > 1) {
+        // Prefer a unique fingerprint on this card if available; otherwise disambiguate with grid position
+        const uniqueFp = it.fingerprints?.[0];
+        if (uniqueFp) {
+          it.id = uniqueFp;
+          it.shortId = uniqueFp.replace(/^[a-z-]+:/, '').slice(0, 8);
+        } else {
+          it.id = `${it.id}@${Math.round(it.absLeft / 16)}x${Math.round(it.absTop / 16)}`;
+          it.shortId = it.id.replace(/^[a-z-]+:/, '').slice(0, 8);
+          it.isVolatileId = true;
+          it.idCollided = true;
+        }
+      }
     }
 
     // Sort in reading order: row by row (40px tolerance), left to right
@@ -557,6 +636,23 @@
       videoTabActive,
       totalRawCards: cards.length
     };
+  }
+
+  function isGenericLabel(label) {
+    if (!label || typeof label !== 'string') return true;
+    const t = label.trim();
+    if (!t || t.startsWith('视频 ')) return true;
+    return /^(video|clip|movie|generated video|untitled|image|thumbnail|视频|影片|图片)$/i.test(t);
+  }
+
+  function dist2D(a, b) {
+    return Math.hypot((a.absLeft || 0) - (b.absLeft || 0), (a.absTop || 0) - (b.absTop || 0));
+  }
+
+  function hasFingerprintOverlap(aFps, bFps) {
+    if (!aFps?.length || !bFps?.length) return false;
+    const set = new Set(aFps);
+    return bFps.some((fp) => set.has(fp));
   }
 
   // Sweep the main grid from top to bottom so even virtualized/lazy-loaded videos are captured
@@ -577,18 +673,49 @@
     const getScrollHeight = () => (isWindowScroll ? document.documentElement.scrollHeight : scrollEl.scrollHeight);
 
     const originalScrollTop = getScrollTop();
-    const discovered = new Map(); // id -> item (without stale DOM reference)
+    const discovered = []; // deduplicated items (without holding strong DOM references)
+
+    const findDiscoveredMatch = (it) => {
+      for (const existing of discovered) {
+        // 1. Exact same live DOM element
+        const liveEl = existing.elementRef?.deref();
+        if (liveEl && liveEl === it.element) return existing;
+        // 2. Exact same non-colliding ID
+        if (existing.id === it.id && !existing.idCollided && !it.idCollided) return existing;
+        // 3. Shared stable fingerprint at the same grid slot (e.g. <video> mounted over <img> mid-scan)
+        if (
+          hasFingerprintOverlap(existing.fingerprints, it.fingerprints) &&
+          Math.abs(existing.absTop - it.absTop) <= 64 &&
+          Math.abs(existing.absLeft - it.absLeft) <= 64
+        ) {
+          return existing;
+        }
+        // 4. Exact same visual grid cell (prevents duplicates if a lazy card switched from placeholder/pos to media URL)
+        if (
+          Math.abs(existing.absTop - it.absTop) <= 24 &&
+          Math.abs(existing.absLeft - it.absLeft) <= 24 &&
+          Math.abs(existing.width - it.width) <= 24
+        ) {
+          return existing;
+        }
+      }
+      return null;
+    };
 
     const collectCurrent = () => {
       const snap = scanVisibleCards({ videoOnly });
       for (const it of snap.items) {
-        const existing = discovered.get(it.id);
+        const existing = findDiscoveredMatch(it);
         if (!existing) {
-          discovered.set(it.id, {
+          discovered.push({
             id: it.id,
             shortId: it.shortId,
             thumbUrl: it.thumbUrl,
             label: it.label,
+            fingerprints: Array.from(new Set(it.fingerprints || [])),
+            isVolatileId: !!it.isVolatileId,
+            idCollided: !!it.idCollided,
+            elementRef: it.elementRef,
             isVideo: it.isVideo,
             videoReasons: it.videoReasons,
             scrollTop: getScrollTop(),
@@ -597,8 +724,25 @@
             width: it.width,
             height: it.height
           });
-        } else if (!existing.thumbUrl && it.thumbUrl) {
-          existing.thumbUrl = it.thumbUrl;
+        } else {
+          // Merge newly discovered stable fingerprints / better thumbnail / upgraded non-volatile ID
+          const mergedFps = new Set([...(existing.fingerprints || []), ...(it.fingerprints || [])]);
+          existing.fingerprints = Array.from(mergedFps);
+          if (existing.isVolatileId && !it.isVolatileId) {
+            existing.id = it.id;
+            existing.shortId = it.shortId;
+            existing.isVolatileId = false;
+            existing.idCollided = !!it.idCollided;
+          }
+          if (!existing.thumbUrl && it.thumbUrl) {
+            existing.thumbUrl = it.thumbUrl;
+          }
+          if (isGenericLabel(existing.label) && !isGenericLabel(it.label)) {
+            existing.label = it.label;
+          }
+          if (it.elementRef) {
+            existing.elementRef = it.elementRef;
+          }
         }
       }
     };
@@ -607,7 +751,7 @@
     setScrollTop(0);
     await U.sleep(360, signal);
     collectCurrent();
-    onProgress?.(discovered.size, 0);
+    onProgress?.(discovered.length, 0);
 
     const maxSteps = 120;
     let stuckAtBottom = 0;
@@ -637,7 +781,7 @@
       collectCurrent();
 
       const pct = scrollH > clientH ? Math.min(100, Math.round((getScrollTop() / (scrollH - clientH)) * 100)) : 100;
-      onProgress?.(discovered.size, pct);
+      onProgress?.(discovered.length, pct);
 
       if (Math.abs(getScrollTop() - before) < 2) {
         stuckAtBottom++;
@@ -649,7 +793,7 @@
     setScrollTop(originalScrollTop < 120 ? 0 : originalScrollTop);
     await U.sleep(200, signal);
 
-    const list = Array.from(discovered.values());
+    const list = discovered.slice();
     list.sort((a, b) => {
       if (Math.abs(a.absTop - b.absTop) > 40) return a.absTop - b.absTop;
       return a.absLeft - b.absLeft;
@@ -661,68 +805,129 @@
     };
   }
 
-  // Locate a specific video card DOM element by its stable ID (re-scrolling if virtualized)
-  async function locateCardById(item, { videoOnly = false, signal } = {}) {
-    const matchFromSnap = (snap) => {
-      const exact = snap.items.find((it) => it.id === item.id);
+  // Verify that a located card DOM element still corresponds to the expected item (guards against virtual DOM recycling)
+  function verifyCardElement(cardEl, item, otherIds = null) {
+    if (!cardEl || !cardEl.isConnected) return false;
+    const current = extractCardIdentity(cardEl);
+    if (current.id === item.id) return true;
+    if (otherIds && otherIds.has(current.id)) return false;
+    if (hasFingerprintOverlap(current.fingerprints, item.fingerprints)) return true;
+    if (item.isVolatileId || current.isVolatileId) {
+      if (!isGenericLabel(item.label) && current.label === item.label) return true;
+      const liveEl = item.elementRef?.deref();
+      if (liveEl && liveEl === cardEl) return true;
+    }
+    return false;
+  }
+
+  // Locate a specific video card DOM element by its stable ID (strict full-page search first, constrained 2D fallback second)
+  async function locateCardById(item, { videoOnly = false, signal, excludeElements = null, otherIds = null } = {}) {
+    const isExcluded = (it) => {
+      if (excludeElements && excludeElements.has(it.element)) return true;
+      if (otherIds && it.id !== item.id && otherIds.has(it.id)) return true;
+      return false;
+    };
+
+    const matchStrict = (snap) => {
+      // 1. Exact ID match
+      const exact = snap.items.find((it) => it.id === item.id && !(excludeElements && excludeElements.has(it.element)));
       if (exact) return exact;
-      // Fallback: match by unique prompt title + close vertical position (in case signed video URL rotated)
-      if (item.label && !item.label.startsWith('视频 ')) {
-        const byLabel = snap.items.filter((it) => it.label === item.label);
-        if (byLabel.length === 1) return byLabel[0];
-        if (byLabel.length > 1) {
-          byLabel.sort((a, b) => Math.abs(a.absTop - (item.absTop || 0)) - Math.abs(b.absTop - (item.absTop || 0)));
-          return byLabel[0];
+
+      // 2. Stable fingerprint intersection (handles <video> mounting/unmounting after scan)
+      if (item.fingerprints?.length) {
+        const byFp = snap.items.filter((it) => !isExcluded(it) && hasFingerprintOverlap(it.fingerprints, item.fingerprints));
+        if (byFp.length === 1) return byFp[0];
+        if (byFp.length > 1) {
+          byFp.sort((a, b) => dist2D(a, item) - dist2D(b, item));
+          if (dist2D(byFp[0], item) <= 140) return byFp[0];
         }
       }
+
+      // 3. Same live DOM node via WeakRef (only if not recycled to another known item)
+      const liveEl = item.elementRef?.deref();
+      if (liveEl && liveEl.isConnected) {
+        const liveHit = snap.items.find((it) => it.element === liveEl && !isExcluded(it));
+        if (liveHit && dist2D(liveHit, item) <= 160) return liveHit;
+      }
+
       return null;
     };
 
-    const findInCurrent = () => matchFromSnap(scanVisibleCards({ videoOnly }));
+    const matchFuzzy = (snap) => {
+      const pool = snap.items.filter((it) => !isExcluded(it));
+      if (!pool.length) return null;
 
-    let found = findInCurrent();
-    if (found && found.element?.isConnected) {
-      return found.element;
-    }
-
-    const snap = scanVisibleCards({ videoOnly: false });
-    const scrollEl = snap.scrollContainer;
-    const isWindowScroll = scrollEl === document.documentElement || scrollEl === document.body;
-    const setScrollTop = (y) => {
-      const clamped = Math.max(0, y);
-      if (isWindowScroll) {
-        window.scrollTo({ top: clamped, behavior: 'instant' });
-      } else {
-        scrollEl.scrollTop = clamped;
+      // Fallback A: non-generic prompt label + 2D distance (both absLeft and absTop!)
+      if (!isGenericLabel(item.label)) {
+        const byLabel = pool
+          .filter((it) => it.label === item.label)
+          .map((it) => ({ it, d: dist2D(it, item) }))
+          .sort((a, b) => a.d - b.d);
+        if (byLabel.length && byLabel[0].d <= 240) {
+          return byLabel[0].it;
+        }
       }
+
+      // Fallback B: exact grid slot coordinates when URL rotated completely
+      const byPos = pool
+        .filter((it) => Math.abs(it.absLeft - (item.absLeft || 0)) <= 36 && Math.abs(it.absTop - (item.absTop || 0)) <= 36)
+        .map((it) => ({ it, d: dist2D(it, item) }))
+        .sort((a, b) => a.d - b.d);
+      if (byPos.length) {
+        return byPos[0].it;
+      }
+
+      return null;
     };
-    const getClientHeight = () => (isWindowScroll ? window.innerHeight : scrollEl.clientHeight);
-    const getScrollHeight = () => (isWindowScroll ? document.documentElement.scrollHeight : scrollEl.scrollHeight);
 
-    // Try recorded scrollTop and neighboring offsets
-    const offsets = [0, -240, 240, -520, 520];
-    for (const delta of offsets) {
-      setScrollTop((item.scrollTop || 0) + delta);
-      await U.sleep(320, signal);
-      found = findInCurrent();
-      if (found && found.element?.isConnected) {
-        return found.element;
+    const searchWithMatcher = async (matcher, { skipCurrent = false } = {}) => {
+      if (!skipCurrent) {
+        const hit = matcher(scanVisibleCards({ videoOnly }));
+        if (hit && hit.element?.isConnected) return hit.element;
       }
-    }
 
-    // Fallback full sweep to rediscover the card if layout shifted
-    const clientH = getClientHeight();
-    const stepSize = Math.max(240, Math.floor(clientH * 0.72));
-    for (let y = 0; y <= getScrollHeight(); y += stepSize) {
-      setScrollTop(y);
-      await U.sleep(280, signal);
-      found = findInCurrent();
-      if (found && found.element?.isConnected) {
-        return found.element;
+      const snap = scanVisibleCards({ videoOnly: false });
+      const scrollEl = snap.scrollContainer;
+      const isWindowScroll = scrollEl === document.documentElement || scrollEl === document.body;
+      const setScrollTop = (y) => {
+        const clamped = Math.max(0, y);
+        if (isWindowScroll) {
+          window.scrollTo({ top: clamped, behavior: 'instant' });
+        } else {
+          scrollEl.scrollTop = clamped;
+        }
+      };
+      const getClientHeight = () => (isWindowScroll ? window.innerHeight : scrollEl.clientHeight);
+      const getScrollHeight = () => (isWindowScroll ? document.documentElement.scrollHeight : scrollEl.scrollHeight);
+
+      // Try recorded scrollTop and neighboring offsets
+      const offsets = [0, -240, 240, -520, 520];
+      for (const delta of offsets) {
+        setScrollTop((item.scrollTop || 0) + delta);
+        await U.sleep(300, signal);
+        const hit = matcher(scanVisibleCards({ videoOnly }));
+        if (hit && hit.element?.isConnected) return hit.element;
       }
-    }
 
-    return null;
+      // Full top-to-bottom sweep
+      const clientH = getClientHeight();
+      const stepSize = Math.max(240, Math.floor(clientH * 0.72));
+      for (let y = 0; y <= getScrollHeight(); y += stepSize) {
+        setScrollTop(y);
+        await U.sleep(260, signal);
+        const hit = matcher(scanVisibleCards({ videoOnly }));
+        if (hit && hit.element?.isConnected) return hit.element;
+      }
+
+      return null;
+    };
+
+    // Phase 1: Always search strictly across the whole grid BEFORE ever trying fuzzy fallback
+    const strictEl = await searchWithMatcher(matchStrict);
+    if (strictEl) return strictEl;
+
+    // Phase 2: Constrained 2D fuzzy fallback (never matches cards belonging to other items or already downloaded)
+    return searchWithMatcher(matchFuzzy);
   }
 
   // Generate a safe diagnostic snapshot to help troubleshoot DOM changes quickly
@@ -817,7 +1022,7 @@
     });
 
     const report = {
-      version: '1.0.4',
+      version: (typeof chrome !== 'undefined' && chrome.runtime?.getManifest?.()?.version) || '1.0.5',
       url: location.href,
       projectId: U.getProjectId(),
       projectName: U.getProjectName(),
@@ -849,6 +1054,8 @@
     scanVisibleCards,
     scanAllVideos,
     locateCardById,
+    verifyCardElement,
+    extractCardIdentity,
     generateDiagnosticReport,
     isVideoFilterActive
   };

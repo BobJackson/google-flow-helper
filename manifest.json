@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Google Flow 1080p 批量下载助手",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "自动化 Google Flow 项目视频批量 1080p 高清重塑与串行下载，支持进度监测、自动重试与按项目归类命名。",
   "permissions": [
     "downloads",

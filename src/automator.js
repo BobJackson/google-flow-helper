@@ -40,6 +40,7 @@
       this.port = null;
       this.pingTimer = null;
       this.pendingDownloadResolvers = new Map(); // requestId -> handler
+      this.pendingExpectAcks = new Map();        // requestId -> resolve
 
       this.running = false;
       this.paused = false;
@@ -50,6 +51,12 @@
       this.queueStats = { doneCount: 0, skippedCount: 0, failedCount: 0, total: 0 };
       this.lastActionTrace = {};
       this.actionHistory = [];
+
+      // Per-batch isolation guards to prevent wrong-card / duplicate downloads
+      this.batchId = '';
+      this.lastCardEl = null;
+      this.usedCardElements = new Set();
+      this.queueItemIds = new Set();
 
       this.settings = {
         quality: '1080p',          // '4k' | '1080p' | '720p' | '270p'
@@ -64,6 +71,17 @@
 
       this.downloadedIds = new Set();
       this.connectPort();
+
+      // Receive fallback messages sent via chrome.tabs.sendMessage when the MV3 SW port reconnects
+      try {
+        chrome.runtime.onMessage.addListener((msg) => {
+          if (!msg || !msg.type) return false;
+          if (msg.type.startsWith('DOWNLOAD_') || msg.type === 'EXPECT_ACK') {
+            this.handleBackgroundMessage(msg);
+          }
+          return false;
+        });
+      } catch (_) {}
     }
 
     connectPort() {
@@ -112,12 +130,54 @@
 
     handleBackgroundMessage(msg) {
       if (!msg || !msg.type) return;
-      if (msg.type === 'PONG' || msg.type === 'EXPECT_ACK') return;
+      if (msg.type === 'PONG') return;
+      if (msg.type === 'EXPECT_ACK') {
+        const resolveAck = this.pendingExpectAcks.get(msg.requestId);
+        if (resolveAck) {
+          this.pendingExpectAcks.delete(msg.requestId);
+          resolveAck(true);
+        }
+        return;
+      }
 
       const handler = this.pendingDownloadResolvers.get(msg.requestId);
       if (handler) {
         handler(msg);
       }
+    }
+
+    async armExpectation(payload, signal) {
+      const { requestId } = payload;
+      const ackPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingExpectAcks.delete(requestId);
+          resolve(false);
+        }, 700);
+        this.pendingExpectAcks.set(requestId, (ok) => {
+          clearTimeout(timer);
+          resolve(ok);
+        });
+      });
+
+      this.postToBackground({ type: 'EXPECT_DOWNLOAD', ...payload });
+      const acked = await ackPromise;
+      if (acked) return true;
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+      // Fallback via one-off runtime message (wakes MV3 service worker reliably even if port reconnecting)
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'EXPECT_DOWNLOAD', ...payload });
+        return Boolean(res?.ok);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async notifyBatchLifecycle(type, batchId) {
+      this.postToBackground({ type, batchId });
+      try {
+        await chrome.runtime.sendMessage({ type, batchId });
+      } catch (_) {}
     }
 
     async loadSettings() {
@@ -236,23 +296,26 @@
       const cardRect = cardEl.getBoundingClientRect();
       const candidates = [];
 
-      // Collect buttons inside card
-      const innerBtns = Array.from(cardEl.querySelectorAll('button, [role="button"]'));
+      // Collect buttons strictly inside card first
+      const innerBtns = Array.from(cardEl.querySelectorAll('button, [role="button"]')).filter(
+        (btn) => !U.isInsideExtensionUI(btn)
+      );
       for (const btn of innerBtns) {
-        if (!U.isInsideExtensionUI(btn)) candidates.push(btn);
+        candidates.push(btn);
       }
 
-      // Also inspect floating overlay menu triggers positioned over the card
+      // Only inspect external floating overlay triggers strictly inside cardRect (no bleed from adjacent cards)
+      const innerBtnSet = new Set(innerBtns);
       const allPopupTriggers = document.querySelectorAll(
         'button[aria-haspopup="menu"], button[aria-haspopup="true"], [role="button"][aria-haspopup="menu"], button.mat-mdc-menu-trigger, button.mat-menu-trigger'
       );
       for (const btn of allPopupTriggers) {
-        if (U.isInsideExtensionUI(btn) || candidates.includes(btn)) continue;
+        if (U.isInsideExtensionUI(btn) || innerBtnSet.has(btn)) continue;
         const r = btn.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) continue;
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
-        if (cx >= cardRect.left - 8 && cx <= cardRect.right + 8 && cy >= cardRect.top - 8 && cy <= cardRect.bottom + 8) {
+        if (cx >= cardRect.left + 2 && cx <= cardRect.right - 2 && cy >= cardRect.top + 2 && cy <= cardRect.bottom - 2) {
           candidates.push(btn);
         }
       }
@@ -415,8 +478,8 @@
 
       const beforeMenus = new Set(this.getVisibleMenus());
       const findActionMenu = () => {
-        const menus = this.getVisibleMenus();
-        // Require the opened menu to actually contain the "下载" / "Download" action item (or fresh menu with items)
+        const menus = this.getVisibleMenus().filter((m) => !beforeMenus.has(m));
+        // Require the freshly opened menu to actually contain the "下载" / "Download" action item
         const withDownload = menus.find((m) => Boolean(this.findDownloadMenuItem(m)));
         if (withDownload) return withDownload;
         return null;
@@ -430,12 +493,14 @@
       let menu = null;
 
       // Strategy 1: If the tile itself is an Angular Material mat-context-menu-trigger (always visibility: visible!),
-      // trigger contextmenu directly on it first so Angular CDK positions and restores focus cleanly.
+      // hover it briefly first so any shared hover state points to this exact tile, then trigger contextmenu.
       const isContextMenuTrigger =
         cardEl.classList.contains('mat-context-menu-trigger') ||
         cardEl.tagName === 'FLOW-GRID-TILE-CONTAINER';
 
       const tryContextMenu = async (targetEl) => {
+        U.dispatchHover(targetEl, 0.5, 0.5);
+        await U.sleep(50, signal);
         const { x, y } = U.getElementPoint(targetEl, 0.5, 0.5);
         try {
           targetEl.dispatchEvent(new MouseEvent('contextmenu', {
@@ -572,7 +637,7 @@
       return null;
     }
 
-    findQualityMenuItem(quality, excludeMenu) {
+    findQualityMenuItem(quality, excludeMenu, preExistingMenus = null) {
       const qLower = (quality || '1080p').toLowerCase();
       const targetRegex =
         qLower === '4k' ? /(?:^|[^\d])4k(?![\da-z])/i :
@@ -581,9 +646,10 @@
         /(?:^|[^\d])270p(?![\da-z])|\bgif\b/i;
 
       const allMenus = this.getVisibleMenus();
-      // Search newly opened submenu overlays first
+      // Search freshly opened submenu overlays first
       const orderedMenus = [
-        ...allMenus.filter((m) => m !== excludeMenu),
+        ...allMenus.filter((m) => m !== excludeMenu && (!preExistingMenus || !preExistingMenus.has(m))),
+        ...allMenus.filter((m) => m !== excludeMenu && preExistingMenus && preExistingMenus.has(m)),
         ...allMenus.filter((m) => m === excludeMenu)
       ];
 
@@ -645,7 +711,8 @@
         throw new Error(`操作菜单中未找到「下载」选项 [菜单文本: ${preview}]`);
       }
 
-      const checkQuality = () => this.findQualityMenuItem(quality, rootMenu);
+      const preExistingMenus = new Set(this.getVisibleMenus());
+      const checkQuality = () => this.findQualityMenuItem(quality, rootMenu, preExistingMenus);
 
       // Attempt 1: Hover + pointermove + focus (triggers both Angular Material & Radix submenus)
       try { downloadItem.focus({ preventScroll: true }); } catch (_) {}
@@ -749,11 +816,27 @@
       };
     }
 
-    async queryFallbackDownloadStatus(requestId, sinceTs) {
+    isMenuClosing(el) {
+      if (!el || !el.isConnected) return true;
+      const menu = el.closest('[role="menu"], .mat-mdc-menu-panel, .mat-menu-panel, [data-radix-menu-content]') || el;
+      const state = menu.getAttribute('data-state') || el.getAttribute('data-state') || '';
+      if (state === 'closed') return true;
+      if (menu.classList.contains('ng-animating') || menu.classList.contains('ng-leave')) return true;
+      const style = window.getComputedStyle(menu);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return true;
+      if (parseFloat(style.opacity) < 0.85) return true;
+      return false;
+    }
+
+    async queryFallbackDownloadStatus(requestId, sinceTs, { batchId = '', videoId = '', index = 0, downloadId = null } = {}) {
       try {
         const res = await chrome.runtime.sendMessage({
           type: 'CHECK_DOWNLOAD_STATUS',
           requestId,
+          batchId: batchId || this.batchId,
+          videoId,
+          index,
+          downloadId,
           since: sinceTs
         });
         return res?.download || null;
@@ -762,184 +845,212 @@
       }
     }
 
-    async waitForUpscaleAndDownload({ requestId, quality, clickTime, onTick, signal }) {
+    async waitForUpscaleAndDownload({ requestId, videoId, index, quality, clickTime, dlState, onTick, signal }) {
       const maxWaitMs = Math.max(60_000, (this.settings.maxWaitMinutes || 6) * 60 * 1000);
-      const noSignalFastFailMs = (quality === '1080p' || quality === '4k') ? 25_000 : 18_000;
-      const postToastGoneGraceMs = 45_000;
-
-      let downloadStarted = false;
-      let downloadCompleted = false;
-      let downloadInterrupted = false;
-      let interruptError = '';
-      let savedFilename = '';
-      let savedFileSize = 0;
+      const noSignalFastFailMs = (quality === '1080p' || quality === '4k') ? 35_000 : 22_000;
+      const postToastGoneGraceMs = 90_000;
 
       let toastSeen = false;
       let toastFirstSeenAt = 0;
       let toastGoneAt = 0;
+      let lastFallbackPollAt = 0;
 
-      const onBgEvent = (msg) => {
-        if (msg.type === 'DOWNLOAD_CREATED') {
-          downloadStarted = true;
-          if (msg.filename) savedFilename = msg.filename;
-          this.onLog(`已捕获浏览器下载任务${msg.filename ? ': ' + msg.filename.split(/[\\/]/).pop() : ''}`, 'info');
-        } else if (msg.type === 'DOWNLOAD_FILENAME') {
-          if (msg.filename) savedFilename = msg.filename;
-        } else if (msg.type === 'DOWNLOAD_COMPLETE') {
-          downloadStarted = true;
-          downloadCompleted = true;
-          if (msg.filename) savedFilename = msg.filename;
-          savedFileSize = msg.fileSize || 0;
-        } else if (msg.type === 'DOWNLOAD_INTERRUPTED') {
-          downloadInterrupted = true;
-          interruptError = msg.error || 'INTERRUPTED';
+      while (true) {
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
         }
-      };
 
-      this.pendingDownloadResolvers.set(requestId, onBgEvent);
+        const now = Date.now();
+        const elapsed = now - clickTime;
+        const toast = this.detectPageToast();
 
-      try {
-        while (true) {
-          if (signal?.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
+        if (toast.upscaling) {
+          if (!toastSeen) {
+            toastSeen = true;
+            toastFirstSeenAt = now;
+            this.onLog('检测到右上角「高清重塑」提示框，正在等待云端处理...', 'info');
           }
+          toastGoneAt = 0;
+        } else if (toastSeen && !toastGoneAt) {
+          toastGoneAt = now;
+          this.onLog('右上角重塑提示框已消失，等待浏览器保存文件...', 'info');
+        }
 
-          const now = Date.now();
-          const elapsed = now - clickTime;
-          const toast = this.detectPageToast();
+        // Report live stage to UI
+        const qualityLabel = quality === '4k' ? '4K' : quality;
+        const stage = dlState.completed
+          ? '已完成'
+          : dlState.started
+          ? '下载保存中'
+          : toast.upscaling
+          ? `${qualityLabel} 高清重塑中`
+          : toastSeen
+          ? '等待下载落盘'
+          : '等待响应';
+        onTick?.({ stage, elapsed });
 
+        // 1. Success: browser download completed!
+        if (dlState.completed) {
+          // Wait briefly if upscale toast is still fading out
           if (toast.upscaling) {
-            if (!toastSeen) {
-              toastSeen = true;
-              toastFirstSeenAt = now;
-              this.onLog('检测到右上角「高清重塑」提示框，正在等待云端处理...', 'info');
-            }
-            toastGoneAt = 0;
-          } else if (toastSeen && !toastGoneAt) {
-            toastGoneAt = now;
-            this.onLog('右上角重塑提示框已消失，等待浏览器保存文件...', 'info');
+            await U.waitFor(() => !this.detectPageToast().upscaling, {
+              timeout: 4500,
+              interval: 250,
+              signal
+            });
           }
+          return {
+            status: 'done',
+            filename: dlState.filename,
+            fileSize: dlState.fileSize,
+            downloadId: dlState.downloadId,
+            elapsedMs: Date.now() - clickTime
+          };
+        }
 
-          // Report live stage to UI
-          const qualityLabel = quality === '4k' ? '4K' : quality;
-          const stage = downloadCompleted
-            ? '已完成'
-            : downloadStarted
-            ? '下载保存中'
-            : toast.upscaling
-            ? `${qualityLabel} 高清重塑中`
-            : toastSeen
-            ? '等待下载落盘'
-            : '等待响应';
-          onTick?.({ stage, elapsed });
+        // 2. Failure: Chrome download interrupted
+        if (dlState.interrupted) {
+          return {
+            status: 'failed',
+            reason: `浏览器下载中断 (${dlState.interruptError})`
+          };
+        }
 
-          // 1. Success: browser download completed!
-          if (downloadCompleted) {
-            // Wait briefly if upscale toast is still fading out
-            if (toast.upscaling) {
-              await U.waitFor(() => !this.detectPageToast().upscaling, {
-                timeout: 4500,
-                interval: 250,
-                signal
-              });
+        // 3. Failure: explicit error toast shown by Google Flow
+        if (toast.error && !dlState.started) {
+          return {
+            status: 'failed',
+            reason: `页面提示错误：${toast.errorText.slice(0, 60)}`
+          };
+        }
+
+        // Periodic fallback poll if download started or toast finished (recovers immediately if SW push was missed)
+        const shouldPollFallback =
+          (dlState.started && now - lastFallbackPollAt >= 5000) ||
+          (toastSeen && !toast.upscaling && toastGoneAt && now - toastGoneAt >= 8000 && now - lastFallbackPollAt >= 6000) ||
+          (!this.port && elapsed >= 4000 && now - lastFallbackPollAt >= 5000);
+
+        if (shouldPollFallback) {
+          lastFallbackPollAt = now;
+          const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 500, {
+            batchId: this.batchId,
+            videoId,
+            index,
+            downloadId: dlState.downloadId
+          });
+          if (fallbackDl) {
+            if (fallbackDl.state === 'complete') {
+              return {
+                status: 'done',
+                filename: fallbackDl.filename || dlState.filename || '',
+                fileSize: fallbackDl.fileSize || 0,
+                downloadId: fallbackDl.id,
+                elapsedMs: Date.now() - clickTime
+              };
             }
+            if (fallbackDl.state === 'interrupted') {
+              return {
+                status: 'failed',
+                reason: `浏览器下载中断 (${fallbackDl.error || 'INTERRUPTED'})`
+              };
+            }
+            if (fallbackDl.state === 'in_progress') {
+              dlState.started = true;
+              dlState.downloadId = fallbackDl.id;
+            }
+          }
+        }
+
+        // 4. Fast fail if neither upscale toast nor download started after clicking
+        if (!toastSeen && !dlState.started && elapsed > noSignalFastFailMs) {
+          const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 500, {
+            batchId: this.batchId,
+            videoId,
+            index,
+            downloadId: dlState.downloadId
+          });
+          if (fallbackDl) {
+            if (fallbackDl.state === 'complete') {
+              return {
+                status: 'done',
+                filename: fallbackDl.filename || '',
+                fileSize: fallbackDl.fileSize || 0,
+                downloadId: fallbackDl.id,
+                elapsedMs: Date.now() - clickTime
+              };
+            }
+            if (fallbackDl.state === 'in_progress') {
+              dlState.started = true;
+              dlState.downloadId = fallbackDl.id;
+              continue;
+            }
+          }
+          const dupNote = dlState.duplicateCount > 0 ? '（期间拦截到重复下载流，疑似页面未触发新视频）' : '';
+          return {
+            status: 'failed',
+            reason: `点击 ${quality} 后 ${Math.round(noSignalFastFailMs / 1000)} 秒内未检测到重塑提示或下载启动${dupNote}`
+          };
+        }
+
+        // 5. Upscale toast appeared and disappeared, check if download finished or silently aborted
+        if (
+          toastSeen &&
+          !toast.upscaling &&
+          toastGoneAt &&
+          !dlState.started &&
+          now - toastGoneAt > postToastGoneGraceMs &&
+          now - toastFirstSeenAt > 6000
+        ) {
+          const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 500, {
+            batchId: this.batchId,
+            videoId,
+            index,
+            downloadId: dlState.downloadId
+          });
+          if (fallbackDl && fallbackDl.state === 'complete') {
             return {
               status: 'done',
-              filename: savedFilename,
-              fileSize: savedFileSize,
+              filename: fallbackDl.filename || '',
+              fileSize: fallbackDl.fileSize || 0,
+              downloadId: fallbackDl.id,
               elapsedMs: Date.now() - clickTime
             };
           }
-
-          // 2. Failure: Chrome download interrupted
-          if (downloadInterrupted) {
-            return {
-              status: 'failed',
-              reason: `浏览器下载中断 (${interruptError})`
-            };
+          if (fallbackDl && fallbackDl.state === 'in_progress') {
+            dlState.started = true;
+            dlState.downloadId = fallbackDl.id;
+            continue;
           }
-
-          // 3. Failure: explicit error toast shown by Google Flow
-          if (toast.error && !downloadStarted) {
-            return {
-              status: 'failed',
-              reason: `页面提示错误：${toast.errorText.slice(0, 60)}`
-            };
-          }
-
-          // 4. Fast fail if neither upscale toast nor download started after clicking
-          if (!toastSeen && !downloadStarted && elapsed > noSignalFastFailMs) {
-            const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 1500);
-            if (fallbackDl) {
-              if (fallbackDl.state === 'complete') {
-                return {
-                  status: 'done',
-                  filename: fallbackDl.filename || '',
-                  fileSize: fallbackDl.fileSize || 0,
-                  elapsedMs: Date.now() - clickTime
-                };
-              }
-              if (fallbackDl.state === 'in_progress') {
-                downloadStarted = true;
-                continue;
-              }
-            }
-            return {
-              status: 'failed',
-              reason: `点击 ${quality} 后 ${Math.round(noSignalFastFailMs / 1000)} 秒内未检测到重塑提示或下载启动`
-            };
-          }
-
-          // 5. Upscale toast appeared and disappeared, check if download finished or silently aborted
-          if (
-            toastSeen &&
-            !toast.upscaling &&
-            toastGoneAt &&
-            !downloadStarted &&
-            now - toastGoneAt > postToastGoneGraceMs &&
-            now - toastFirstSeenAt > 6000
-          ) {
-            const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 1500);
-            if (fallbackDl && fallbackDl.state === 'complete') {
-              return {
-                status: 'done',
-                filename: fallbackDl.filename || '',
-                fileSize: fallbackDl.fileSize || 0,
-                elapsedMs: Date.now() - clickTime
-              };
-            }
-            if (fallbackDl && fallbackDl.state === 'in_progress') {
-              downloadStarted = true;
-              continue;
-            }
-            return {
-              status: 'failed',
-              reason: '重塑提示消失后超过 45 秒未收到文件下载（如手动关闭了提示框，请勿关闭提示框）'
-            };
-          }
-
-          // 6. Global timeout
-          if (elapsed > maxWaitMs) {
-            const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 1500);
-            if (fallbackDl && fallbackDl.state === 'complete') {
-              return {
-                status: 'done',
-                filename: fallbackDl.filename || '',
-                fileSize: fallbackDl.fileSize || 0,
-                elapsedMs: Date.now() - clickTime
-              };
-            }
-            return {
-              status: 'failed',
-              reason: `等待超时（超过 ${this.settings.maxWaitMinutes} 分钟）`
-            };
-          }
-
-          await U.sleep(500, signal);
+          return {
+            status: 'failed',
+            reason: `重塑提示消失后超过 ${Math.round(postToastGoneGraceMs / 1000)} 秒未收到文件下载（如手动关闭了提示框，请勿关闭提示框）`
+          };
         }
-      } finally {
-        this.pendingDownloadResolvers.delete(requestId);
-        this.postToBackground({ type: 'CLEAR_EXPECTATION', requestId });
+
+        // 6. Global timeout
+        if (elapsed > maxWaitMs) {
+          const fallbackDl = await this.queryFallbackDownloadStatus(requestId, clickTime - 500, {
+            batchId: this.batchId,
+            videoId,
+            index,
+            downloadId: dlState.downloadId
+          });
+          if (fallbackDl && fallbackDl.state === 'complete') {
+            return {
+              status: 'done',
+              filename: fallbackDl.filename || '',
+              fileSize: fallbackDl.fileSize || 0,
+              downloadId: fallbackDl.id,
+              elapsedMs: Date.now() - clickTime
+            };
+          }
+          return {
+            status: 'failed',
+            reason: `等待超时（超过 ${this.settings.maxWaitMinutes} 分钟）`
+          };
+        }
+
+        await U.sleep(500, signal);
       }
     }
 
@@ -964,6 +1075,7 @@
       const quality = this.settings.quality || '1080p';
       const projectId = U.getProjectId();
       const projectName = U.getProjectName();
+      const otherIds = new Set(Array.from(this.queueItemIds).filter((id) => id !== item.id));
 
       // Ensure no previous upscale toast is still running
       await this.waitIfExistingUpscaleRunning(signal);
@@ -977,15 +1089,43 @@
       this.actionHistory.push(this.lastActionTrace);
       if (this.actionHistory.length > 6) this.actionHistory.shift();
 
-      // 1. Locate DOM card
+      // Clear hover state from previous card before locating the next one
+      if (this.lastCardEl && this.lastCardEl.isConnected) {
+        U.dispatchLeave(this.lastCardEl);
+      }
+
+      // 1. Locate DOM card (strict identity match first, excluding already-downloaded cards in this batch)
       onItemUpdate({ status: 'running', detail: '定位卡片...' });
-      const cardEl = await Scanner.locateCardById(item, { videoOnly: false, signal });
+      let cardEl = await Scanner.locateCardById(item, {
+        videoOnly: false,
+        signal,
+        excludeElements: this.usedCardElements,
+        otherIds
+      });
       if (!cardEl) {
         return { status: 'failed', reason: '未在页面中找到该视频卡片（请先重新扫描）' };
       }
 
       cardEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
       await U.sleep(280, signal);
+
+      // Re-verify card identity after scrolling (guards against virtual scroll DOM recycling/detachment)
+      if (!Scanner.verifyCardElement(cardEl, item, otherIds)) {
+        this.onLog(`#${index} 滚动后检测到卡片节点变化，重新定位...`, 'warn');
+        cardEl = await Scanner.locateCardById(item, {
+          videoOnly: false,
+          signal,
+          excludeElements: this.usedCardElements,
+          otherIds
+        });
+        if (!cardEl || !Scanner.verifyCardElement(cardEl, item, otherIds)) {
+          return { status: 'failed', reason: '滚动后无法确认目标视频卡片身份，已中止以防重复下载' };
+        }
+        cardEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        await U.sleep(240, signal);
+      }
+
+      this.lastCardEl = cardEl;
       this.onHighlightCard(cardEl);
 
       // 2. Open "..." menu
@@ -1000,64 +1140,134 @@
         return { status: 'skipped', reason: '非视频卡片（无 1080p 选项）' };
       }
 
-      // 4. Arm background download tracker BEFORE clicking
+      // 4. Register download event listener AND arm background tracker with ACK BEFORE clicking
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      this.postToBackground({
-        type: 'EXPECT_DOWNLOAD',
-        requestId,
-        videoId: item.id,
-        shortId: item.shortId,
-        index,
-        total,
-        quality,
-        projectName,
-        projectId,
-        organizeFolder: this.settings.organizeFolder !== false,
-        folderRoot: this.settings.folderRoot || 'GoogleFlow'
-      });
-      await U.sleep(80, signal);
+      const dlState = {
+        started: false,
+        completed: false,
+        interrupted: false,
+        interruptError: '',
+        downloadId: null,
+        filename: '',
+        fileSize: 0,
+        duplicateCount: 0
+      };
 
-      // 5. Click target resolution using full pointer+mouse sequence (proven working on Flow's 1080p menuitem)
-      const clickTime = Date.now();
-      const qDesc = `${qualityRes.el.tagName}[role=${qualityRes.el.getAttribute('role') || ''}] "${(qualityRes.text || '').slice(0, 30)}"`;
-      this.onLog(`#${index} 点击「${quality}」(${qDesc})`, 'info');
-      U.dispatchRadixClick(qualityRes.el);
-      await U.sleep(340, signal);
-
-      // If menu is still open after full pointer sequence, try native .click() as fallback
-      if (qualityRes.el.isConnected && U.isElementVisible(qualityRes.el)) {
-        this.lastActionTrace.qualityFallbackNativeClick = true;
-        this.onLog(`#${index} 菜单未关闭，补发原生 .click()`, 'warn');
-        try { qualityRes.el.click(); } catch (_) {}
-        await U.sleep(280, signal);
-      }
-
-      const remainingMenus = this.getVisibleMenus().length;
-      this.lastActionTrace.menusRemainingAfterClick = remainingMenus;
-      if (remainingMenus > 0) {
-        this.onLog(`#${index} 点击后仍有 ${remainingMenus} 个菜单未关闭，执行清理`, 'warn');
-        await this.closeAllMenus(signal);
-      }
-
-      // 6. Wait for upscale toast + Chrome download completion
-      const result = await this.waitForUpscaleAndDownload({
-        requestId,
-        quality,
-        clickTime,
-        signal,
-        onTick: ({ stage, elapsed }) => {
-          onItemUpdate({
-            status: 'running',
-            detail: `${stage} ${U.formatDuration(elapsed)}`
-          });
+      const onBgEvent = (msg) => {
+        if (msg.type === 'DOWNLOAD_CREATED') {
+          dlState.started = true;
+          if (msg.downloadId != null) dlState.downloadId = msg.downloadId;
+          if (msg.filename) dlState.filename = msg.filename;
+          this.onLog(`已捕获浏览器下载任务${msg.filename ? ': ' + msg.filename.split(/[\\/]/).pop() : ''}`, 'info');
+        } else if (msg.type === 'DOWNLOAD_FILENAME') {
+          if (msg.filename) dlState.filename = msg.filename;
+        } else if (msg.type === 'DOWNLOAD_COMPLETE') {
+          dlState.started = true;
+          dlState.completed = true;
+          if (msg.downloadId != null) dlState.downloadId = msg.downloadId;
+          if (msg.filename) dlState.filename = msg.filename;
+          dlState.fileSize = msg.fileSize || 0;
+        } else if (msg.type === 'DOWNLOAD_INTERRUPTED') {
+          dlState.interrupted = true;
+          dlState.interruptError = msg.error || 'INTERRUPTED';
+        } else if (msg.type === 'DOWNLOAD_DUPLICATE_DETECTED') {
+          dlState.duplicateCount++;
+          if (dlState.downloadId != null && msg.downloadId === dlState.downloadId) {
+            dlState.started = false;
+            dlState.downloadId = null;
+            dlState.filename = '';
+          }
+          const dupFrom = msg.duplicateOfIndex ? `#${msg.duplicateOfIndex}` : '前面已下载视频';
+          this.onLog(`#${index} 拦截到重复/滞后的下载流（与 ${dupFrom} 相同），已自动取消并继续等待当前视频...`, 'warn');
         }
-      });
+      };
 
-      if (result.status === 'done') {
-        await this.markDownloaded(item.id, projectId);
+      this.pendingDownloadResolvers.set(requestId, onBgEvent);
+
+      try {
+        await this.armExpectation({
+          requestId,
+          batchId: this.batchId,
+          videoId: item.id,
+          shortId: item.shortId,
+          index,
+          total,
+          quality,
+          projectName,
+          projectId,
+          organizeFolder: this.settings.organizeFolder !== false,
+          folderRoot: this.settings.folderRoot || 'GoogleFlow'
+        }, signal);
+
+        // 5. Click target resolution ONCE; wait patiently for menu close / toast / download before ever considering fallback .click()
+        const clickTime = Date.now();
+        const qDesc = `${qualityRes.el.tagName}[role=${qualityRes.el.getAttribute('role') || ''}] "${(qualityRes.text || '').slice(0, 30)}"`;
+        this.onLog(`#${index} 点击「${quality}」(${qDesc})`, 'info');
+        U.dispatchRadixClick(qualityRes.el);
+
+        const clickAcked = await U.waitFor(() => {
+          if (dlState.started || dlState.completed || dlState.interrupted) return true;
+          if (this.detectPageToast().upscaling) return true;
+          if (!qualityRes.el.isConnected || !U.isElementVisible(qualityRes.el)) return true;
+          if (this.isMenuClosing(qualityRes.el)) return true;
+          return false;
+        }, { timeout: 850, interval: 75, signal });
+
+        // Only fire native .click() fallback if menu is STILL solidly open and NO download/toast started
+        if (
+          !clickAcked &&
+          !dlState.started &&
+          !dlState.completed &&
+          !this.detectPageToast().upscaling &&
+          qualityRes.el.isConnected &&
+          U.isElementVisible(qualityRes.el) &&
+          !this.isMenuClosing(qualityRes.el)
+        ) {
+          this.lastActionTrace.qualityFallbackNativeClick = true;
+          this.onLog(`#${index} 菜单未响应，补发原生 .click()`, 'warn');
+          try { qualityRes.el.click(); } catch (_) {}
+          await U.waitFor(() => (
+            dlState.started ||
+            dlState.completed ||
+            this.detectPageToast().upscaling ||
+            !qualityRes.el.isConnected ||
+            !U.isElementVisible(qualityRes.el)
+          ), { timeout: 500, interval: 75, signal });
+        }
+
+        const remainingMenus = this.getVisibleMenus().length;
+        this.lastActionTrace.menusRemainingAfterClick = remainingMenus;
+        if (remainingMenus > 0) {
+          this.onLog(`#${index} 点击后仍有 ${remainingMenus} 个菜单未关闭，执行清理`, 'warn');
+          await this.closeAllMenus(signal);
+        }
+
+        // 6. Wait for upscale toast + Chrome download completion
+        const result = await this.waitForUpscaleAndDownload({
+          requestId,
+          videoId: item.id,
+          index,
+          quality,
+          clickTime,
+          dlState,
+          signal,
+          onTick: ({ stage, elapsed }) => {
+            onItemUpdate({
+              status: 'running',
+              detail: `${stage} ${U.formatDuration(elapsed)}`
+            });
+          }
+        });
+
+        if (result.status === 'done') {
+          await this.markDownloaded(item.id, projectId);
+        }
+
+        return { ...result, cardEl, requestId, clickTime };
+      } finally {
+        this.pendingDownloadResolvers.delete(requestId);
+        this.postToBackground({ type: 'CLEAR_EXPECTATION', requestId });
       }
-
-      return result;
     }
 
     async runQueue(items, { onItemUpdate, onQueueDone }) {
@@ -1071,6 +1281,13 @@
       let doneCount = 0;
       let skippedCount = 0;
       let failedCount = 0;
+
+      this.batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      this.usedCardElements = new Set();
+      this.queueItemIds = new Set(items.map((it) => it.id));
+      this.lastCardEl = null;
+
+      await this.notifyBatchLifecycle('BATCH_START', this.batchId);
 
       this.queueStats = { doneCount: 0, skippedCount: 0, failedCount: 0, total };
 
@@ -1112,6 +1329,27 @@
               this.onLog(`#${displayIndex} 第 ${attempt}/${maxAttempts} 次重试（等待 5 秒）...`, 'warn');
               onItemUpdate(item.id, { status: 'running', detail: `重试准备 (${attempt}/${maxAttempts})...` });
               await U.sleep(5000, signal);
+
+              // Before firing a second request, verify the previous attempt didn't just finish late!
+              if (finalResult?.requestId && finalResult?.clickTime) {
+                const lateDl = await this.queryFallbackDownloadStatus(finalResult.requestId, finalResult.clickTime - 500, {
+                  batchId: this.batchId,
+                  videoId: item.id,
+                  index: displayIndex
+                });
+                if (lateDl && lateDl.state === 'complete') {
+                  await this.markDownloaded(item.id, U.getProjectId());
+                  finalResult = {
+                    status: 'done',
+                    filename: lateDl.filename || '',
+                    fileSize: lateDl.fileSize || 0,
+                    elapsedMs: Date.now() - finalResult.clickTime,
+                    cardEl: finalResult.cardEl
+                  };
+                  this.onLog(`#${displayIndex} 重试前检测到上一次下载已延迟完成，跳过重复触发`, 'success');
+                  break;
+                }
+              }
             }
 
             try {
@@ -1136,6 +1374,9 @@
           if (signal.aborted) break;
 
           if (finalResult?.status === 'done') {
+            if (finalResult.cardEl) {
+              this.usedCardElements.add(finalResult.cardEl);
+            }
             doneCount++;
             const sizeStr = U.formatBytes(finalResult.fileSize);
             const durStr = U.formatDuration(finalResult.elapsedMs || 0);
@@ -1172,10 +1413,18 @@
           this.onLog(`批量执行异常: ${err?.message || err}`, 'error');
         }
       } finally {
+        const finishedBatchId = this.batchId;
         this.running = false;
         this.paused = false;
         this.currentItemId = null;
         this.abortController = null;
+        this.batchId = '';
+        this.lastCardEl = null;
+        this.usedCardElements.clear();
+        this.queueItemIds.clear();
+        if (finishedBatchId) {
+          this.notifyBatchLifecycle('BATCH_END', finishedBatchId).catch(() => {});
+        }
         this.onHighlightCard(null);
         this.updateBadge('');
         this.onStateChange({ running: false, paused: false, doneCount, skippedCount, failedCount, total });

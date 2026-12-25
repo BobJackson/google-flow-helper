@@ -208,6 +208,12 @@
     return hash.toString(36);
   }
 
+  function isVolatileMediaUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return true;
+    const trimmed = rawUrl.trim().toLowerCase();
+    return trimmed.startsWith('blob:') || trimmed.startsWith('data:');
+  }
+
   function normalizeMediaUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return '';
     if (rawUrl.startsWith('data:')) {
@@ -219,14 +225,17 @@
     try {
       const u = new URL(rawUrl, location.href);
       // Strip volatile signed-URL query parameters while keeping stable asset path/IDs
-      const volatileKeys = [
-        'expires', 'signature', 'googleaccessid', 'token', 'authuser',
+      const volatileKeys = new Set([
+        'expires', 'signature', 'googleaccessid', 'token', 'authuser', 'alt',
+        'key-pair-id', 'policy',
         'x-goog-signature', 'x-goog-date', 'x-goog-expires', 'x-goog-credential',
-        'x-goog-algorithm', 'x-goog-signedheaders', 'alt'
-      ];
+        'x-goog-algorithm', 'x-goog-signedheaders', 'x-goog-security-token',
+        'x-amz-signature', 'x-amz-date', 'x-amz-expires', 'x-amz-credential',
+        'x-amz-algorithm', 'x-amz-signedheaders', 'x-amz-security-token'
+      ]);
       const kept = [];
       for (const [k, v] of u.searchParams.entries()) {
-        if (!volatileKeys.includes(k.toLowerCase())) {
+        if (!volatileKeys.has(k.toLowerCase())) {
           kept.push(`${k}=${v}`);
         }
       }
@@ -237,10 +246,28 @@
     }
   }
 
+  function extractAllUuids(str) {
+    if (!str || typeof str !== 'string') return [];
+    const matches = str.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi);
+    return matches ? matches.map((m) => m.toLowerCase()) : [];
+  }
+
+  function getRouteUuids() {
+    return new Set(extractAllUuids(location.pathname || ''));
+  }
+
   function extractUuid(str) {
+    const all = extractAllUuids(str);
+    return all.length ? all[0] : null;
+  }
+
+  // Extract the most specific asset UUID (skipping blob: ephemeral UUIDs and project/collection route UUIDs)
+  function extractAssetUuid(str, excludeSet = null) {
     if (!str || typeof str !== 'string') return null;
-    const match = str.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    return match ? match[0].toLowerCase() : null;
+    if (isVolatileMediaUrl(str)) return null;
+    const excluded = excludeSet || getRouteUuids();
+    const all = extractAllUuids(str).filter((id) => !excluded.has(id));
+    return all.length ? all[all.length - 1] : null;
   }
 
   function getProjectId() {
@@ -400,8 +427,12 @@
     dispatchRadixClick,
     dispatchKey,
     djb2Hash,
+    isVolatileMediaUrl,
     normalizeMediaUrl,
+    extractAllUuids,
+    getRouteUuids,
     extractUuid,
+    extractAssetUuid,
     getProjectId,
     getProjectName,
     getCleanMenuText,
